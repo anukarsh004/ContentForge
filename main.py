@@ -77,7 +77,6 @@ _NUMBERING = re.compile(r"^\s*(?:\d+[.)]|[-*\u2022])\s*")
 
 
 def _parse_options(text: str, limit: int) -> list[str]:
-    """Pull clean caption strings out of the model's reply."""
     captions: list[str] = []
     seen: set[str] = set()
     for raw_line in text.splitlines():
