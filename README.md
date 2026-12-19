@@ -1,22 +1,28 @@
 # ContentForge
 
-A lightweight Python CLI tool powered by the Google Gemini API that generates three distinct Instagram caption options for any topic, complete with fitting emojis and hashtags.
+A lightweight Python CLI powered by the Google Gemini API that generates Instagram captions, tweets, and blog outlines from a shared system prompt and reusable prompt templates. It also remembers what you generated in `history.json`.
 
 ```
-Topic: morning coffee on a rainy day
-
-Topic: morning coffee on a rainy day  (tone: upbeat)
-  1. Rain outside means extra caffeine inside! Let's crush this cozy day. #RainyDayVibes #CoffeeLover
-  2. Stormy weather has nothing on this espresso boost. Time to seize the day, rain or shine.
-  3. Puddles out, power up! This mug is my ultimate superhero cape today. #CoffeeTime #MorningEnergy
+Blog outline: morning coffee on a rainy day  (revision: make it shorter)
+  Title: Rain and Brews
+  1. The Sound - Embracing the cozy rhythm of falling rain outside the window.
+  2. The Pour - Enjoying the slow, intentional ritual of morning coffee preparation.
+  3. The Steam - Savoring the rising warmth and rich aroma against the chill.
+  4. The Pause - Relishing a quiet moment to read or watch the storm before the day begins.
 ```
 
 ## Features
 
-- **Multiple tones:** `upbeat` (default), `funny`, `professional`, and `casual`
-- **Interactive & one-shot modes:** Loop through topics interactively or pass `--once` for a single run
-- **Configurable model:** Defaults to `gemini-3.5-flash-lite`, overridable via `--model` or `GEMINI_MODEL`
-- **Built-in rate-limit spacing & error handling:** Spaces consecutive requests by 1 second, retries transient 5xx errors, and prints clear messages for missing/invalid keys or quota limits
+- **Three content types:** captions, tweets, and blog outlines
+- **Prompt templates:** a shared system prompt plus parametrised templates for each content type in `prompts.py`
+- **Few-shot tweets:** the tweet template includes two examples to guide length and style (compare with `--no-few-shot`)
+- **Auto hashtags:** caption requests also generate 5-8 relevant hashtags and append them
+- **Persistent history:** every generated piece (type, topic, output, timestamp) is saved to `history.json` and reloaded on startup
+- **Regenerate:** rerun the last request with a revision instruction such as `make it shorter`
+- **Multiple tones for captions:** `upbeat` (default), `funny`, `professional`, and `casual`
+- **Interactive menu & one-shot modes:** loop through the menu or pass `--once` for a single run
+- **Configurable model:** defaults to `gemini-3.5-flash-lite`, overridable via `--model` or `GEMINI_MODEL`
+- **Built-in rate-limit spacing & error handling:** spaces consecutive requests by 1 second, retries transient 5xx errors, and prints clear messages for missing/invalid keys or quota limits
 
 ## Requirements
 
@@ -82,22 +88,36 @@ GEMINI_MODEL=gemini-3.5-flash-lite
 python main.py
 ```
 
-Enter a topic when prompted and press **Enter**. Type `quit`, `exit`, `q`, or press `Ctrl+C` to stop.
+Choose from the menu:
+
+```
+1) Caption
+2) Tweet
+3) Blog outline
+4) View history
+5) Regenerate last
+6) Quit
+```
+
+Each generation is saved to `history.json` as it happens and reloaded on the next startup. Option 5 reruns the last request with a revision instruction (press Enter to use `make it shorter`).
 
 ### One-shot mode & options
 
 ```bash
-python main.py --tone funny
-python main.py --tone professional
-python main.py --once "sunset at the beach" --tone casual
+python main.py --type caption --tone funny --once "sunset at the beach"
+python main.py --type tweet --once "morning coffee"
+python main.py --type tweet --no-few-shot --once "morning coffee"
+python main.py --type blog_outline --once "hiking in the rain"
 python main.py --model gemini-3.5-flash-lite --once "morning coffee"
 ```
 
 | Flag | Description | Default |
 | --- | --- | --- |
+| `--type` | Content type (`caption`, `tweet`, `blog_outline`) for `--once` | `caption` |
 | `--tone` | Caption style (`upbeat`, `funny`, `professional`, `casual`) | `upbeat` |
 | `--model` | Gemini model name | `GEMINI_MODEL` or `gemini-3.5-flash-lite` |
-| `--once TOPIC` | Generate captions for `TOPIC` and exit | Interactive loop |
+| `--once TOPIC` | Generate the chosen content type for `TOPIC` and exit | Interactive menu |
+| `--no-few-shot` | Omit the few-shot examples from tweet prompts | Examples included |
 
 ## Troubleshooting
 
@@ -111,7 +131,9 @@ python main.py --model gemini-3.5-flash-lite --once "morning coffee"
 
 ## Project Structure
 
-- `main.py` — CLI entry point, Gemini API wrapper (`CaptionBot`), prompt builder, and error handling
+- `main.py` — CLI entry point, interactive menu, Gemini wrapper (`ContentForge`), output parsing, and error handling
+- `prompts.py` — Shared system prompt and reusable templates for captions, tweets, blog outlines, and hashtags
+- `history.py` — `ContentHistory` class with JSON load/save via `history.json`
 - `requirements.txt` — Pinned Python dependencies (`google-genai`, `python-dotenv`, etc.)
 - `.env.example` — Template for your local `.env` file
-- `.gitignore` — Excludes `.env`, `venv/`, and Python cache files from Git
+- `.gitignore` — Excludes `.env`, `venv/`, `history.json`, and Python cache files from Git
