@@ -13,6 +13,7 @@ __pycache__/
 
 # Runtime data
 history.json
+calendar.json
 
 # Editor / OS noise
 .vscode/

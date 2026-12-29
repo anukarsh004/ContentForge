@@ -1,4 +1,4 @@
-"""ContentForge - generate captions, tweets and blog outlines with Gemini.
+"""ContentForge - generate captions, tweets, blog outlines and calendars with Gemini.
 
 Run it interactively:
 
@@ -7,6 +7,7 @@ Run it interactively:
 or generate one piece and exit:
 
     python main.py --type tweet --once "morning coffee"
+    python main.py --calendar "coffee, reading" --days 5
 """
 
 from __future__ import annotations
@@ -15,7 +16,9 @@ import argparse
 import os
 import re
 import sys
+import textwrap
 import time
+from collections.abc import Callable
 
 from dotenv import load_dotenv
 from google import genai
@@ -23,6 +26,15 @@ from google.genai import errors as genai_errors
 from google.genai import types
 
 import prompts
+from calendar_store import (
+    CALENDAR_FILE,
+    DAYS,
+    CalendarError,
+    load_calendar,
+    normalize_day,
+    parse_and_validate,
+    save_calendar,
+)
 from history import ContentHistory
 from prompts import DEFAULT_TONE, TONES
 
@@ -45,6 +57,15 @@ TYPE_LABELS = {
 }
 MENU_TYPES = {"1": "caption", "2": "tweet", "3": "blog_outline"}
 DEFAULT_ADJUSTMENT = "make it shorter"
+MAX_JSON_RETRIES = 2
+
+TABLE_COLUMNS = (
+    ("Day", 9, "day"),
+    ("Type", 12, "type"),
+    ("Topic", 20, "topic"),
+    ("Text", 48, "text"),
+    ("Hashtags", 28, "hashtags"),
+)
 
 
 class ContentError(Exception):
@@ -123,6 +144,49 @@ def _clean_outline(text: str) -> str:
     if lines and lines[-1].strip() == "```":
         lines = lines[:-1]
     return "\n".join(line for line in lines if line.strip()).strip()
+
+
+def _clean_topics(topics: list[str] | tuple[str, ...]) -> list[str]:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in topics:
+        topic = " ".join(str(raw).split())
+        if not topic or topic.casefold() in seen:
+            continue
+        seen.add(topic.casefold())
+        cleaned.append(topic)
+    if not cleaned:
+        raise ContentError("Please give me at least one topic, for example: morning coffee.")
+    return cleaned
+
+
+def _clean_days(days: list[str] | tuple[str, ...]) -> list[str]:
+    cleaned: list[str] = []
+    for raw in days:
+        day = normalize_day(raw)
+        if day is None:
+            raise ContentError(
+                f"Unknown day '{raw}'. Use names like Monday, Tuesday, ... "
+                "or just a number of days."
+            )
+        if day not in cleaned:
+            cleaned.append(day)
+    if not cleaned:
+        raise ContentError("Please pick at least one day.")
+    return cleaned
+
+
+def parse_days(spec: str) -> list[str]:
+    spec = (spec or "").strip()
+    if not spec:
+        return list(DAYS)
+    if spec.isdigit():
+        count = int(spec)
+        if not 1 <= count <= len(DAYS):
+            raise ContentError("Give a number of days between 1 and 7.")
+        return list(DAYS[:count])
+    parts = [part for part in re.split(r"[,\s]+", spec) if part]
+    return _clean_days(parts)
 
 
 def _friendly_error(exc: Exception, model: str | None = None) -> str:
@@ -247,6 +311,89 @@ class ContentForge:
             raise ContentError("Gemini replied but returned an empty outline. Please try again.")
         return outline
 
+    def _generate_validated(
+        self,
+        build: Callable[[str | None, str | None], str],
+        days: list[str],
+        temperature: float,
+        max_retries: int,
+    ) -> list[dict]:
+        prompt = build(None, None)
+        problem = ""
+        for attempt in range(1, max_retries + 2):
+            text = self._generate(prompt, temperature=temperature)
+            try:
+                return parse_and_validate(text, days)
+            except CalendarError as exc:
+                problem = str(exc)
+                if attempt > max_retries:
+                    break
+                print(
+                    f"  Attempt {attempt} returned invalid JSON ({problem}). "
+                    "Asking Gemini to fix it..."
+                )
+                prompt = build(text, problem)
+        raise ContentError(
+            f"Gemini did not return valid calendar JSON after {max_retries + 1} attempts. "
+            f"Last problem: {problem}"
+        )
+
+    def generate_calendar(
+        self,
+        topics: list[str],
+        days: list[str] | None = None,
+        tone: str = DEFAULT_TONE,
+        max_retries: int = MAX_JSON_RETRIES,
+    ) -> list[dict]:
+        topics = _clean_topics(topics)
+        days = _clean_days(days) if days else list(DAYS)
+        if tone not in TONES:
+            raise ContentError(
+                f"Unknown tone '{tone}'. Pick one of: {', '.join(sorted(TONES))}."
+            )
+
+        def build(previous: str | None, problem: str | None) -> str:
+            if previous is None:
+                return prompts.calendar(topics, days, tone)
+            return prompts.calendar_repair(previous, problem or "", days)
+
+        return self._generate_validated(build, days, temperature=0.8, max_retries=max_retries)
+
+    def regenerate_day(
+        self,
+        items: list[dict],
+        day: str,
+        tone: str = DEFAULT_TONE,
+        adjustment: str | None = None,
+        max_retries: int = MAX_JSON_RETRIES,
+    ) -> list[dict]:
+        wanted = normalize_day(day)
+        if wanted is None:
+            raise ContentError(
+                f"Unknown day '{day}'. Use names like Monday, Tuesday, ..."
+            )
+        index = next(
+            (i for i, item in enumerate(items) if item.get("day") == wanted), None
+        )
+        if index is None:
+            raise ContentError(f"The calendar has no entry for {wanted}.")
+        current = items[index]
+
+        def build(previous: str | None, problem: str | None) -> str:
+            if previous is None:
+                return prompts.calendar_day(current, tone, adjustment)
+            return prompts.calendar_repair(previous, problem or "", [wanted])
+
+        updated = self._generate_validated(
+            build, [wanted], temperature=0.9, max_retries=max_retries
+        )[0]
+        updated["day"] = wanted
+        updated["type"] = current["type"]
+        updated["topic"] = current["topic"]
+        result = [dict(item) for item in items]
+        result[index] = updated
+        return result
+
 
 def generate_content(
     bot: ContentForge,
@@ -307,6 +454,41 @@ def _show_history(history: ContentHistory) -> None:
         print(f"\n{index}. [{entry['timestamp']}] {label} - {entry['topic']}")
         for line in str(entry.get("output", "")).splitlines():
             print(f"   {line}")
+    print()
+
+
+def _format_calendar_table(items: list[dict]) -> str:
+    lines = [
+        "  ".join(title.ljust(width) for title, width, _ in TABLE_COLUMNS).rstrip(),
+        "  ".join("-" * width for _, width, _ in TABLE_COLUMNS),
+    ]
+    for item in items:
+        cells = []
+        for _, width, key in TABLE_COLUMNS:
+            value = item.get(key, "")
+            if isinstance(value, list):
+                value = " ".join(str(part) for part in value)
+            wrapped = textwrap.wrap(
+                str(value), width=width, break_long_words=False, break_on_hyphens=False
+            )
+            cells.append(wrapped or [""])
+        for row in range(max(len(cell) for cell in cells)):
+            parts = []
+            for (_, width, _), cell in zip(TABLE_COLUMNS, cells):
+                parts.append((cell[row] if row < len(cell) else "").ljust(width))
+            lines.append("  ".join(parts).rstrip())
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+def _show_calendar(items: list[dict]) -> None:
+    if not items:
+        print(f"\nNo calendar saved yet ({CALENDAR_FILE.name} is empty). Generate one first.\n")
+        return
+    days = ", ".join(item["day"] for item in items)
+    print(f"\nContent calendar - {len(items)} entries ({days})")
+    print(f"Saved to {CALENDAR_FILE.name}:\n")
+    print(_format_calendar_table(items))
     print()
 
 
@@ -391,6 +573,80 @@ def _regenerate_last(bot: ContentForge, history: ContentHistory, tone: str) -> N
     _print_result(entry)
 
 
+def _generate_calendar_flow(bot: ContentForge, tone: str) -> None:
+    raw_topics = _prompt("Topics (comma separated): ")
+    if raw_topics is None:
+        raise KeyboardInterrupt
+    try:
+        topics = _clean_topics(part.strip() for part in raw_topics.split(",") if part.strip())
+    except ContentError as exc:
+        print(f"Oops: {exc}\n")
+        return
+
+    day_spec = _prompt("Days [7, or Monday,Tuesday,...]: ")
+    if day_spec is None:
+        raise KeyboardInterrupt
+    try:
+        days = parse_days(day_spec)
+        items = bot.generate_calendar(topics, days, tone=tone)
+    except Exception as exc:
+        print(f"Oops: {_format_cli_error(exc, bot.model)}\n")
+        return
+
+    if not save_calendar(items):
+        print(f"\nWarning: could not write {CALENDAR_FILE.name}; showing it unsaved.")
+    _show_calendar(items)
+
+
+def _regenerate_day_flow(bot: ContentForge, tone: str) -> None:
+    items = load_calendar()
+    if not items:
+        print(f"\nNo calendar saved yet ({CALENDAR_FILE.name} is empty). Generate one first.\n")
+        return
+    print(f"\nSaved days: {', '.join(item['day'] for item in items)}\n")
+    raw_day = _prompt("Day to regenerate: ")
+    if raw_day is None:
+        raise KeyboardInterrupt
+    if not raw_day:
+        print("A day is required, for example: Monday.\n")
+        return
+
+    instruction = _prompt("Revision instruction [a fresh angle]: ")
+    if instruction is None:
+        raise KeyboardInterrupt
+    try:
+        updated = bot.regenerate_day(
+            items, raw_day, tone=tone, adjustment=instruction or "a fresh angle"
+        )
+    except Exception as exc:
+        print(f"Oops: {_format_cli_error(exc, bot.model)}\n")
+        return
+
+    if not save_calendar(updated):
+        print(f"\nWarning: could not write {CALENDAR_FILE.name}; showing it unsaved.")
+    _show_calendar(updated)
+
+
+def run_calendar(
+    bot: ContentForge, topics_spec: str, days_spec: str, tone: str
+) -> int:
+    """Generate a calendar and exit. Returns a process exit code."""
+    try:
+        topics = _clean_topics(
+            part.strip() for part in topics_spec.split(",") if part.strip()
+        )
+        days = parse_days(days_spec)
+        items = bot.generate_calendar(topics, days, tone=tone)
+    except Exception as exc:
+        print(f"\nOops: {_format_cli_error(exc, bot.model)}\n")
+        return 1
+
+    if not save_calendar(items):
+        print(f"\nWarning: could not write {CALENDAR_FILE.name}; showing it unsaved.")
+    _show_calendar(items)
+    return 0
+
+
 def run_interactive(bot: ContentForge, history: ContentHistory, tone: str) -> int:
     print("ContentForge")
     print(
@@ -405,13 +661,16 @@ def run_interactive(bot: ContentForge, history: ContentHistory, tone: str) -> in
             print("3) Blog outline")
             print("4) View history")
             print("5) Regenerate last")
-            print("6) Quit")
+            print("6) Generate week calendar")
+            print("7) View calendar")
+            print("8) Regenerate calendar day")
+            print("9) Quit")
 
             choice = _prompt("Choose an option: ")
             if choice is None:
                 print("\nBye!")
                 break
-            if choice in {"6", "q", "quit", "exit"}:
+            if choice in {"9", "q", "quit", "exit"}:
                 print("Bye!")
                 break
             if choice == "4":
@@ -420,9 +679,18 @@ def run_interactive(bot: ContentForge, history: ContentHistory, tone: str) -> in
             if choice == "5":
                 _regenerate_last(bot, history, tone)
                 continue
+            if choice == "6":
+                _generate_calendar_flow(bot, tone)
+                continue
+            if choice == "7":
+                _show_calendar(load_calendar())
+                continue
+            if choice == "8":
+                _regenerate_day_flow(bot, tone)
+                continue
             content_type = MENU_TYPES.get(choice)
             if content_type is None:
-                print("Please choose 1-6.\n")
+                print("Please choose 1-9.\n")
                 continue
 
             topic = _prompt("Topic: ")
@@ -458,7 +726,7 @@ def run_interactive(bot: ContentForge, history: ContentHistory, tone: str) -> in
 def main(argv: list[str] | None = None) -> int:
     _configure_output_encoding()
     parser = argparse.ArgumentParser(
-        description="Generate captions, tweets and blog outlines for a topic."
+        description="Generate captions, tweets, blog outlines and content calendars."
     )
     parser.add_argument(
         "--tone", choices=sorted(TONES), default=DEFAULT_TONE, help="Caption tone."
@@ -477,6 +745,16 @@ def main(argv: list[str] | None = None) -> int:
         "--once", metavar="TOPIC", help="Generate content for TOPIC and exit."
     )
     parser.add_argument(
+        "--calendar",
+        metavar="TOPICS",
+        help="Generate a content calendar for comma-separated TOPICS and exit.",
+    )
+    parser.add_argument(
+        "--days",
+        default="",
+        help="Days for --calendar: 1-7 or comma-separated day names (default: all 7).",
+    )
+    parser.add_argument(
         "--no-few-shot",
         action="store_true",
         help="Omit few-shot examples from tweet prompts.",
@@ -492,6 +770,8 @@ def main(argv: list[str] | None = None) -> int:
     bot = ContentForge(model=args.model, few_shot=not args.no_few_shot)
     history = ContentHistory()
 
+    if args.calendar is not None:
+        return run_calendar(bot, args.calendar, args.days, args.tone)
     if args.once is not None:
         return run_once(bot, history, args.content_type, args.once, args.tone)
     return run_interactive(bot, history, args.tone)
